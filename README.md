@@ -31,6 +31,7 @@ pointing it at anything newer.
 - [Why](#why)
 - [What you get](#what-you-get)
 - [Requirements](#requirements)
+- [Building on Windows](#building-on-windows)
 - [Usage](#usage)
 - [What the script does, step by step](#what-the-script-does-step-by-step)
 - [Installing the result](#installing-the-result)
@@ -92,7 +93,8 @@ were added; it hasn't been re-run since.
 ## Requirements
 
 - A Linux PC, x86_64. The build was done on an Arch-based distribution; ROCKNIX's build
-  scripts also support Debian/Ubuntu and others.
+  scripts also support Debian/Ubuntu and others. On Windows, use WSL2: see
+  [Building on Windows](#building-on-windows).
 - About **80 GB of free disk space** under the folder you build in, and a few hours for the
   first build (later builds only rebuild what changed).
 - `git`, `make`, `python3`. ROCKNIX's build checks for everything else it needs when it starts
@@ -101,6 +103,77 @@ were added; it hasn't been re-run since.
   blob, while building.
 - Alternatively, with `--docker`, docker or podman instead of the host packages. ROCKNIX's
   build container is used; this route has not been tested with these patches yet.
+
+## Building on Windows
+
+ROCKNIX can only be built on Linux, but Windows 10 and 11 can run Linux through **WSL2**, and
+the build works there like on any Ubuntu machine. This route hasn't been tested with these
+patches yet; if something goes wrong, the notes below are the usual suspects.
+
+1. **Install WSL2 with Ubuntu.** In PowerShell opened as administrator:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+   Restart if asked, then open **Ubuntu** from the Start menu and create a user when it asks.
+
+2. **Give WSL enough memory** (optional on 16 GB PCs, recommended on 8 GB ones). WSL2 gets half
+   of the PC's RAM by default, and parts of the build need a lot of it. Create
+   `%UserProfile%\.wslconfig` with:
+
+   ```ini
+   [wsl2]
+   memory=8GB
+   swap=8GB
+   ```
+
+   Use about three quarters of your RAM for `memory`. Run `wsl --shutdown` in PowerShell so it
+   takes effect, then open Ubuntu again.
+
+3. **Clone and build inside Ubuntu's own filesystem**, in the Ubuntu terminal:
+
+   ```sh
+   sudo apt update && sudo apt install -y git make python3 curl
+   cd ~
+   git clone <this repository>
+   cd rocknix-h700-mali
+   ./build.sh
+   ```
+
+   ROCKNIX's dependency check then installs the rest of what it needs with `apt` (it asks
+   for your Ubuntu password).
+
+4. **Get the result.** In Windows Explorer the output folder is at
+
+   ```
+   \\wsl$\Ubuntu\home\<your Ubuntu user>\rocknix-h700-mali\rocknix\target\
+   ```
+
+   From there, flash the `.img.gz` with balenaEtcher or Raspberry Pi Imager, or copy the
+   `.tar` to the device's `update` network share. See
+   [Installing the result](#installing-the-result).
+
+Things that go wrong on Windows:
+
+- **Don't build on a Windows drive.** Paths like `/mnt/c/Users/...` are the Windows disk seen
+  from Linux: much slower, and the build breaks on its case-insensitive file names, symlinks
+  and permissions. Stay under `~` inside Ubuntu. The script refuses to build under `/mnt/<drive>/`.
+- **Clone inside Ubuntu, not with Git for Windows.** Git for Windows usually converts files to
+  Windows line endings, which breaks shell scripts (`bash\r: No such file or directory`) and
+  patches. This repository's `.gitattributes` forces Unix line endings, so a Windows clone
+  should be fine, but cloning inside Ubuntu avoids the question entirely. A clone made before
+  that file existed can be fixed with `git rm --cached -r . && git reset --hard`.
+- **Disk space is taken from drive C:.** Ubuntu's files live in a virtual disk file that grows
+  as needed (by default under `%LocalAppData%\Packages\`), so C: needs the ~80 GB free. It
+  doesn't shrink by itself when you delete the build; after deleting it, shut WSL down
+  (`wsl --shutdown`) and compact the disk, for example with `diskpart`'s `compact vdisk` or,
+  on recent WSL versions, `wsl --manage Ubuntu --set-sparse true`.
+- **It's slower than native Linux**, so plan for the long end of "several hours" on the first
+  build. Keep the PC from sleeping while it runs; WSL pauses when Windows sleeps.
+- **Docker Desktop** with its WSL2 backend can run the `--docker` build instead of installing
+  packages into Ubuntu. Run `./build.sh --docker` from the Ubuntu terminal, still inside
+  Ubuntu's filesystem.
 
 ## Usage
 

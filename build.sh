@@ -61,6 +61,16 @@ done
 
 SRC="$(mkdir -p "$(dirname "${SRC}")" && cd "$(dirname "${SRC}")" && pwd)/$(basename "${SRC}")"
 
+# WSL: a build on a Windows drive (/mnt/c, ...) is very slow and breaks on case
+# insensitivity, symlinks and permissions. Build inside the Linux filesystem.
+if grep -qi microsoft /proc/version 2>/dev/null; then
+  case "${SRC}" in
+    /mnt/[a-zA-Z]/*)
+      die "${SRC} is on a Windows drive. Under WSL, build inside the Linux filesystem, \
+for example: --src ~/rocknix (see README.md, 'Building on Windows')" ;;
+  esac
+fi
+
 for cmd in git python3; do
   command -v "${cmd}" >/dev/null || die "'${cmd}' is required"
 done

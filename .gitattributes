@@ -1,0 +1,6 @@
+# Keep Unix line endings on every checkout, including Git for Windows with
+# core.autocrlf=true: a CRLF build.sh fails to run ("bash\r") and CRLF patches
+# no longer apply to ROCKNIX.
+* text=auto eol=lf
+# Never convert patches: they must stay byte-exact.
+*.patch -text
