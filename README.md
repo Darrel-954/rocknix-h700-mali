@@ -11,6 +11,15 @@ tells you which file to flash.
 ./build.sh
 ```
 
+> [!WARNING]
+> **A full build takes several hours and about 80 GB of disk space.** It compiles ROCKNIX's
+> whole toolchain and every package from source, twice (32-bit and 64-bit), and downloads all
+> their sources on the way. Make sure the disk you build on has room: by default that's the
+> `rocknix/` folder next to this README; `--src /path/on/a/bigger/disk` builds elsewhere.
+> Later builds reuse that work and are much faster. The script repeats this warning, shows how
+> much space is free, and asks before it starts. `./build.sh --check` only checks that the
+> patches apply, in under a minute, without building.
+
 **Status:** working, daily-used on one device (Anbernic RG35XX-2024). Built on one specific
 ROCKNIX commit; see [Which ROCKNIX it builds on](#which-rocknix-it-builds-on) before
 pointing it at anything newer.
@@ -112,6 +121,7 @@ Options:
 | `--src DIR` | Where the ROCKNIX checkout lives (default `./rocknix`). Reused on later runs. |
 | `--docker` | Build in ROCKNIX's build container instead of on the host. |
 | `--check` | Fetch and apply the patches, but don't build. Quick way to see if a ref works. |
+| `--yes` | Don't ask for confirmation before building (for unattended runs). Without a terminal the script never asks. |
 
 Examples:
 

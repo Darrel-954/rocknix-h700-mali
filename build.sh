@@ -19,6 +19,7 @@ REF="tested"
 SRC="${HERE}/rocknix"
 USE_DOCKER=0
 CHECK_ONLY=0
+ASSUME_YES=0
 
 usage() {
   cat <<EOF
@@ -35,7 +36,10 @@ Options:
   --src DIR     ROCKNIX checkout to use or create (default: ./rocknix)
   --docker      Build inside ROCKNIX's build container (needs docker or podman)
   --check       Only fetch and apply the patches, don't build
+  --yes         Don't ask for confirmation before building
   -h, --help    Show this help
+
+A full build takes several hours and about ${MIN_FREE_GB} GB of disk space.
 EOF
 }
 
@@ -49,6 +53,7 @@ while [ $# -gt 0 ]; do
     --src)    [ $# -ge 2 ] || die "--src needs a value"; SRC="$2"; shift 2 ;;
     --docker) USE_DOCKER=1; shift ;;
     --check)  CHECK_ONLY=1; shift ;;
+    --yes)    ASSUME_YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
@@ -63,6 +68,38 @@ if [ "${CHECK_ONLY}" = 0 ] && [ "${USE_DOCKER}" = 0 ]; then
   command -v make >/dev/null || die "'make' is required (or use --docker)"
 fi
 ls "${PATCH_DIR}"/*.patch >/dev/null 2>&1 || die "no patches found in ${PATCH_DIR}"
+
+# --- Warn about time and space before doing anything big ----------------------
+
+if [ "${CHECK_ONLY}" = 0 ]; then
+  free_gb="$(df -Pk "$(dirname "${SRC}")" | awk 'NR==2 { print int($4 / 1048576) }')"
+  if [ "${free_gb}" -lt "${MIN_FREE_GB}" ]; then
+    space_note="$(printf '\033[1;31monly %s GB free there: not enough\033[0m' "${free_gb}")"
+  else
+    space_note="${free_gb} GB free there"
+  fi
+  cat >&2 <<EOF
+
+$(printf '\033[1;33m')!!! A full ROCKNIX build is big and slow !!!$(printf '\033[0m')
+
+  Time:  several hours for the first build (the whole toolchain and every
+         package, compiled twice: 32-bit and 64-bit). Later runs only rebuild
+         what changed.
+  Disk:  about ${MIN_FREE_GB} GB under ${SRC}
+         (${space_note}). Use --src to build on another disk.
+  Net:   ROCKNIX downloads every package's source during the build.
+
+  To only check that the patches apply, without building, use --check.
+
+EOF
+  if [ "${ASSUME_YES}" = 0 ] && [ -t 0 ]; then
+    read -r -p "Start the build? [y/N] " answer
+    case "${answer}" in
+      y|Y|yes|YES) ;;
+      *) die "cancelled" ;;
+    esac
+  fi
+fi
 
 # --- Resolve what to build on -------------------------------------------------
 
@@ -144,11 +181,6 @@ if [ "${CHECK_ONLY}" = 1 ]; then
 fi
 
 # --- Build --------------------------------------------------------------------
-
-free_gb="$(df -Pk "${SRC}" | awk 'NR==2 { print int($4 / 1048576) }')"
-if [ "${free_gb}" -lt "${MIN_FREE_GB}" ]; then
-  warn "only ${free_gb} GB free under ${SRC}; a full H700 build needs about ${MIN_FREE_GB} GB"
-fi
 
 cd "${SRC}"
 STAMP="$(mktemp)"
