@@ -193,6 +193,7 @@ Options:
 | `--ref <ref>` | Any ROCKNIX tag, branch or commit. |
 | `--src DIR` | Where the ROCKNIX checkout lives (default `./rocknix`). Reused on later runs. |
 | `--docker` | Build in ROCKNIX's build container instead of on the host. |
+| `--release` | Build images to publish: see [Building images to publish](#building-images-to-publish). Implies `--docker`. |
 | `--check` | Fetch and apply the patches, but don't build. Quick way to see if a ref works. |
 | `--yes` | Don't ask for confirmation before building (for unattended runs). Without a terminal the script never asks. |
 
@@ -205,6 +206,32 @@ Examples:
 
 Running it again is safe: it reuses the checkout, resets its `h700-mali` branch to the chosen
 ROCKNIX commit, re-applies the patches and lets ROCKNIX rebuild only what changed.
+
+### Building images to publish
+
+An ordinary build records details of the machine it was built on inside the image: the
+kernel's version string names the user and host (`Linux version … (user@host)`), hundreds of
+binaries contain the build folder's full path (usually including the home folder, so the
+user name), the build date is in the local time zone, and the update `.tar` lists the user as
+owner of every file. Fine for yourself, not for images you hand out.
+
+`./build.sh --release` avoids all of that:
+
+- It builds in ROCKNIX's build container with the checkout mounted at `/build`, so every
+  compiled-in path is `/build/…`.
+- The container gets a bare environment (no `HOME`, `USER` or other host variables, which
+  ROCKNIX's docker target would otherwise copy in), UTC as the time zone, and a generic kernel
+  build user and host.
+- The patch commits in the checkout always get the same hashes for the same ROCKNIX base
+  (fixed committer, dates taken from the patches), so the `BUILD_ID` the image reports can be
+  reproduced from this repository.
+- After the build it unpacks the update `.tar`, searches the kernel and every file of the
+  system image for this machine's user name, host name, home folder, build path and local
+  time zone, and fails if it finds any. The `.img.gz` files hold the same kernel and system
+  image.
+
+It needs docker (or podman) and `unsquashfs` (package `squashfs-tools`). The first release
+build is a full build in a fresh checkout, so use a separate `--src` folder for it.
 
 ## What the script does, step by step
 

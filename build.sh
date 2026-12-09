@@ -20,6 +20,12 @@ SRC="${HERE}/rocknix"
 USE_DOCKER=0
 CHECK_ONLY=0
 ASSUME_YES=0
+RELEASE=0
+# Committer of the patch commits in the ROCKNIX checkout. Fixed, with commit
+# dates taken from the patches, so the same base and patches always give the
+# same commit hash, which the image reports as its BUILD_ID.
+AM_NAME="rocknix-h700-mali"
+AM_EMAIL="build@localhost"
 
 usage() {
   cat <<EOF
@@ -30,11 +36,14 @@ Fetches ROCKNIX, applies the H700 Mali patches and builds a flashable image.
 Options:
   --ref REF     What to build on top of (default: tested)
                   tested   the upstream commit these patches were tested on
-                  latest   the newest ROCKNIX release tag (experimental)
+                  latest   ROCKNIX's latest published release
                   next     the tip of ROCKNIX's next branch (experimental)
                   <ref>    any tag, branch or commit of ROCKNIX
   --src DIR     ROCKNIX checkout to use or create (default: ./rocknix)
   --docker      Build inside ROCKNIX's build container (needs docker or podman)
+  --release     Build images to publish: in the container (implies --docker),
+                with no user name, host name, home folder, local path or
+                time zone of this machine in them, and check the result
   --check       Only fetch and apply the patches, don't build
   --yes         Don't ask for confirmation before building
   -h, --help    Show this help
@@ -52,6 +61,7 @@ while [ $# -gt 0 ]; do
     --ref)    [ $# -ge 2 ] || die "--ref needs a value"; REF="$2"; shift 2 ;;
     --src)    [ $# -ge 2 ] || die "--src needs a value"; SRC="$2"; shift 2 ;;
     --docker) USE_DOCKER=1; shift ;;
+    --release) RELEASE=1; USE_DOCKER=1; shift ;;
     --check)  CHECK_ONLY=1; shift ;;
     --yes)    ASSUME_YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -176,8 +186,8 @@ git -C "${SRC}" checkout -q -B "${BRANCH}" "${TARGET_COMMIT}"
 # --- Apply the patches --------------------------------------------------------
 
 log "Applying $(ls "${PATCH_DIR}"/*.patch | wc -l) patches"
-if ! git -C "${SRC}" -c user.name="rocknix-h700-mali" -c user.email="build@localhost" \
-     am -q -3 --whitespace=nowarn "${PATCH_DIR}"/*.patch; then
+if ! git -C "${SRC}" -c user.name="${AM_NAME}" -c user.email="${AM_EMAIL}" \
+     am -q -3 --whitespace=nowarn --committer-date-is-author-date "${PATCH_DIR}"/*.patch; then
   failed="$(cat "${SRC}/.git/rebase-apply/final-commit" 2>/dev/null | head -n 1 || true)"
   git -C "${SRC}" am --abort || true
   die "patch '${failed:-?}' does not apply to ${TARGET}. ROCKNIX changed the same files; \
@@ -200,8 +210,18 @@ BUILD_LOG="${SRC}/build-${DEVICE}.log"
 if [ "${USE_DOCKER}" = 1 ]; then
   command -v docker >/dev/null || command -v podman >/dev/null ||
     die "--docker needs docker or podman"
-  log "Building in ROCKNIX's build container (several hours on a first build). Log: ${BUILD_LOG}"
-  make "docker-${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
+  if [ "${RELEASE}" = 1 ]; then
+    # ROCKNIX's docker target copies every host environment variable into the
+    # container (HOME, USER, ...) and mounts the checkout at its host path.
+    # Give it a bare environment and a neutral path instead.
+    log "Release build in ROCKNIX's build container at /build (several hours on a first build). Log: ${BUILD_LOG}"
+    env -i PATH="${PATH}" HOME=/tmp TERM="${TERM:-dumb}" LANG=C.UTF-8 TZ=UTC \
+      KBUILD_BUILD_USER=rocknix KBUILD_BUILD_HOST=builder DOCKER_WORK_DIR=/build \
+      make "docker-${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
+  else
+    log "Building in ROCKNIX's build container (several hours on a first build). Log: ${BUILD_LOG}"
+    make "docker-${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
+  fi
 else
   # ROCKNIX's dependency check on Arch-based hosts asks for gcc-12/g++-12 by name.
   # Nothing in the build calls them, so point those names at the host compiler.
@@ -223,6 +243,50 @@ fi
 mapfile -t outputs < <(find "${SRC}/target" -maxdepth 1 -newer "${STAMP}" \
   \( -name "ROCKNIX-${DEVICE}.aarch64-*.img.gz" -o -name "ROCKNIX-${DEVICE}.aarch64-*.tar" \) | sort)
 [ "${#outputs[@]}" -gt 0 ] || die "the build finished but produced no image; see ${BUILD_LOG}"
+
+# --- Release check: nothing that identifies this machine ----------------------
+
+verify_release() {
+  local tarf="$1" work kernel_strings owners n hits found=0
+  command -v unsquashfs >/dev/null || die "--release needs unsquashfs (squashfs-tools) to check the image"
+  local needles=("${HOME}" "${SRC}" "$(cd "${SRC}" && pwd -P)" "/run/media/$(id -un)/"
+                 "$(id -un)@$(uname -n)")
+  [ "$(date +%Z)" = "UTC" ] || needles+=(" $(date +%Z) $(date +%Y)")
+
+  work="$(mktemp -d "${SRC}/.release-check.XXXXXX")"
+  trap 'rm -rf "${work}"; rm -f "${STAMP}"' EXIT
+  log "Checking ${tarf##*/} for details of this machine"
+  tar -xf "${tarf}" -C "${work}" --wildcards '*/target/KERNEL' '*/target/SYSTEM'
+  unsquashfs -q -n -d "${work}/sys" "$(find "${work}" -name SYSTEM)" >/dev/null 2>&1 ||
+    die "could not unpack the system image for checking"
+  kernel_strings="${work}/kernel.strings"
+  strings "$(find "${work}" -name KERNEL)" > "${kernel_strings}"
+
+  grep -m1 'Linux version' "${kernel_strings}" | sed 's/^/    kernel: /' || true
+  sed -n 's/^\(BUILD_[A-Z]*\)=/    \1=/p' "${work}/sys/etc/os-release"
+
+  owners="$(tar -tvf "${tarf}" | awk '{ print $2 }' | sort -u)"
+  if printf '%s\n' "${owners}" | grep -q "^$(id -un)/"; then
+    warn "the .tar records '$(id -un)' as file owner"; found=1
+  fi
+  for n in "${needles[@]}"; do
+    hits="$(grep -rlaF -- "${n}" "${work}/sys" "${kernel_strings}" 2>/dev/null || true)"
+    if [ -n "${hits}" ]; then
+      warn "found '${n}' in $(printf '%s\n' "${hits}" | wc -l) file(s), e.g. $(printf '%s\n' "${hits}" | sed -n 1p | sed "s|${work}/sys/||;s|${kernel_strings}|KERNEL|")"
+      found=1
+    fi
+  done
+  rm -rf "${work}"
+  trap 'rm -f "${STAMP}"' EXIT
+  [ "${found}" = 0 ] || die "the image contains details of this machine; don't publish it"
+  log "No user name, host name, home folder, local path or local time zone found."
+}
+
+if [ "${RELEASE}" = 1 ]; then
+  for f in "${outputs[@]}"; do
+    case "${f}" in *.tar) verify_release "${f}" ;; esac
+  done
+fi
 
 echo
 log "Done. Built on ROCKNIX ${TARGET} (${TARGET_COMMIT:0:12}):"
