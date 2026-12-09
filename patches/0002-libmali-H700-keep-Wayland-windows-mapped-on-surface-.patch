@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darrel-954 <366899932+Darrel-954@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 03:44:56 +0000
+Subject: [PATCH 2/6] libmali: H700: keep Wayland windows mapped on surface
+ destroy
+
+The blob attaches a NULL buffer and commits when an EGL window surface
+is destroyed, unmapping the toplevel. RetroArch keeps its window across
+a video reinit and is then killed by the compositor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../graphics/libmali/scripts/patch-libmali-noafbc.py | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py b/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
+index faad59c..3394df9 100755
+--- a/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
++++ b/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
+@@ -5,7 +5,8 @@ Disable AFBC in the Rockchip libmali bifrost-g31 g29p1 blob for SoCs whose
+ Mali-G31 is configured without AFBC (Allwinner H616/H700: GPU register
+ AFBC_FEATURES = 0x00010001). The blob assumes every G31 supports AFBC and
+ places render targets in AFBC layout, which makes fragment jobs fault with
+-DATA_INVALID_FAULT.
++DATA_INVALID_FAULT. Also stops the blob unmapping Wayland windows on EGL
++surface teardown (see the last entries).
+ 
+ Each patch entry is (file offset, expected original words, replacement words).
+ The script refuses to modify anything unless the input matches the known blob
+@@ -22,6 +23,7 @@ KNOWN_SHA256 = "9a931238bf5dd65d58e30bc92d6ab4e8417f858b5778dc2fb7fb6430dc7d3b83
+ 
+ MOV_W0_0 = 0x52800000
+ RET = 0xD65F03C0
++NOP = 0xD503201F
+ 
+ PATCHES = [
+     # Per-format "AFBC supported" switch (HAL): used by Vulkan image creation.
+@@ -35,6 +37,12 @@ PATCHES = [
+     # Default of the WAYLAND_AFBC config option (Wayland window buffers):
+     # true -> false. "strb w0, [x8, #8]" -> "strb wzr, [x8, #8]"
+     (0x1C70C68, (0x39002100,), (0x3900211F,)),
++    # Wayland window surface teardown attaches a NULL buffer and commits,
++    # which unmaps the app's xdg_toplevel. A window kept across a video
++    # reinit (RetroArch) then gets "xdg_surface has never been configured".
++    # Mesa does not do this; drop the attach and commit.
++    (0x45B4E8, (0x9401B082,), (NOP,)),
++    (0x45B4F4, (0x9401B07F,), (NOP,)),
+ ]
+ 
+ 
+@@ -50,7 +58,7 @@ def main():
+             sys.exit(f"{path}: unexpected code at {off:#x}: {[hex(w) for w in cur]}")
+         struct.pack_into(f"<{len(new)}I", data, off, *new)
+     open(path, "wb").write(data)
+-    print(f"{path}: applied {len(PATCHES)} AFBC patch(es)")
++    print(f"{path}: applied {len(PATCHES)} patch(es)")
+ 
+ 
+ if __name__ == "__main__":

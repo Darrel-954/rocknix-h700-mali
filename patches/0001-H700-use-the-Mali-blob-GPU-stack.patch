@@ -1,0 +1,1010 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darrel-954 <366899932+Darrel-954@users.noreply.github.com>
+Date: Sat, 05 Dec 2026 22:33:02 +0000
+Subject: [PATCH 1/6] H700: use the Mali blob GPU stack
+
+Build mali_kbase r54p2 and the bifrost-g31 g29p1 libmali for H700,
+with runtime PM/reset fixes, devfreq, a libmali AFBC-disable patch,
+CMA dma-heap alias for scanout and a GPU devfreq udev hook.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../usr/lib/udev/rules.d/90-gpu-devfreq.rules |   2 +
+ .../lib/udev/rules.d/90-mali-dma-heap.rules   |   6 +
+ .../devices/H700/linux/linux.aarch64.conf     |   2 +-
+ projects/ROCKNIX/devices/H700/options         |  14 +-
+ ...ree-add-reset-control-and-runtime-pm.patch | 120 +++++++
+ .../002-lowercase-interrupts-first.patch      |  31 ++
+ .../004-devfreq-resume-flush-workqueue.patch  |  32 ++
+ ...-hold-gpu-in-reset-across-runtime-pm.patch | 105 +++++++
+ ...frost-fix-subgroups-on-4-wide-Bifros.patch | 295 ++++++++++++++++++
+ ...dexed-indirect-draws-with-no-indices.patch |  30 ++
+ ...ead-the-index-min-max-search-over-th.patch | 115 +++++++
+ .../packages/graphics/libmali/package.mk      |  14 +-
+ .../libmali/scripts/patch-libmali-noafbc.py   |  57 ++++
+ .../quirks/platforms/H700/090-ui_service      |   2 +
+ .../linux-drivers/mali-bifrost/package.mk     |   4 +
+ 15 files changed, 820 insertions(+), 9 deletions(-)
+ create mode 100644 projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-gpu-devfreq.rules
+ create mode 100644 projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-dma-heap.rules
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mali-bifrost/0001-platform-devicetree-add-reset-control-and-runtime-pm.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mali-bifrost/002-lowercase-interrupts-first.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mali-bifrost/004-devfreq-resume-flush-workqueue.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mali-bifrost/005-platform-devicetree-hold-gpu-in-reset-across-runtime-pm.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mesa/0001-pan-bi-panvk-panfrost-fix-subgroups-on-4-wide-Bifros.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mesa/0002-libpan-skip-indexed-indirect-draws-with-no-indices.patch
+ create mode 100644 projects/ROCKNIX/devices/H700/patches/mesa/0004-libpan-panvk-spread-the-index-min-max-search-over-th.patch
+ create mode 100755 projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
+
+diff --git a/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-gpu-devfreq.rules b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-gpu-devfreq.rules
+new file mode 100644
+index 0000000..845e1fd
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-gpu-devfreq.rules
+@@ -0,0 +1,2 @@
++# The GPU driver can probe after autostart has run 400-set_gpu_overclock.
++ACTION=="add", SUBSYSTEM=="devfreq", KERNEL=="1800000.gpu", RUN+="/usr/lib/autostart/quirks/platforms/H700/400-set_gpu_overclock"
+diff --git a/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-dma-heap.rules b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-dma-heap.rules
+new file mode 100644
+index 0000000..3db9741
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-dma-heap.rules
+@@ -0,0 +1,6 @@
++# The Mali blob's GBM backend allocates scanout buffers from
++# /dev/dma_heap/system-uncached (falling back to "system"). sun4i-drm has no
++# IOMMU and can only import physically contiguous buffers, so a "system" heap
++# buffer fails DRM_IOCTL_PRIME_FD_TO_HANDLE with EINVAL and sway cannot light
++# the panel. Expose the CMA heap under the name the blob looks for.
++SUBSYSTEM=="dma_heap", KERNEL=="default_cma_region", SYMLINK+="dma_heap/system-uncached"
+diff --git a/projects/ROCKNIX/devices/H700/linux/linux.aarch64.conf b/projects/ROCKNIX/devices/H700/linux/linux.aarch64.conf
+index eb43556..cd211df 100644
+--- a/projects/ROCKNIX/devices/H700/linux/linux.aarch64.conf
++++ b/projects/ROCKNIX/devices/H700/linux/linux.aarch64.conf
+@@ -4597,7 +4597,7 @@ CONFIG_DRM_PANEL_SIMPLE=y
+ # CONFIG_DRM_PANEL_XINPENG_XPP055C272 is not set
+ # end of Display Panels
+ 
+-CONFIG_DRM_PANFROST=y
++CONFIG_DRM_PANFROST=m
+ # CONFIG_DRM_PANTHOR is not set
+ # CONFIG_DRM_PL111 is not set
+ # CONFIG_DRM_QXL is not set
+diff --git a/projects/ROCKNIX/devices/H700/options b/projects/ROCKNIX/devices/H700/options
+index f22e2db..8e5244d 100644
+--- a/projects/ROCKNIX/devices/H700/options
++++ b/projects/ROCKNIX/devices/H700/options
+@@ -39,12 +39,18 @@
+     ATF_BL31_BINARY="bl31.bin"
+ 
+   # Mali GPU family
+-    MALI_FAMILY="g31"
+-    GRAPHIC_DRIVERS="panfrost"
++    MALI_FAMILY="bifrost-g31"
++    GRAPHIC_DRIVERS="mali panfrost"
+ 
+   # For maximum cross compatbility
+     PREFER_GLES="yes"
+ 
++  # VULKAN_SUPPORT
++    VULKAN_SUPPORT="yes"
++
++  # Vulkan implementation to use (vulkan-loader / no)
++    VULKAN="vulkan-loader"
++
+   # Batteryplus voltage-based battery percentage daemon (yes / no)
+     BATTERYPLUS_SUPPORT="yes"
+ 
+@@ -58,7 +64,7 @@
+   # for a list of additional drivers see packages/linux-drivers
+   # Space separated list is supported,
+   # e.g. ADDITIONAL_DRIVERS="DRIVER1 DRIVER2"
+-    ADDITIONAL_DRIVERS=""
++    ADDITIONAL_DRIVERS="mali-bifrost"
+ 
+   # Additional Firmware to use ( )
+   # Space separated list is supported,
+@@ -66,7 +72,7 @@
+     FIRMWARE=""
+ 
+   # Additional packages to install
+-    ADDITIONAL_PACKAGES=""
++    ADDITIONAL_PACKAGES="libmali"
+ 
+   # Debug tty path
+     DEBUG_TTY="/dev/ttyS0"
+diff --git a/projects/ROCKNIX/devices/H700/patches/mali-bifrost/0001-platform-devicetree-add-reset-control-and-runtime-pm.patch b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/0001-platform-devicetree-add-reset-control-and-runtime-pm.patch
+new file mode 100644
+index 0000000..2dfb76e
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/0001-platform-devicetree-add-reset-control-and-runtime-pm.patch
+@@ -0,0 +1,120 @@
++--- a/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/Kbuild
+++++ b/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/Kbuild
++@@ -18,6 +18,10 @@
++ # along with this program; if not, you can access it online at
++ # http://www.gnu.org/licenses/gpl-2.0.html.
++ #
+++# Enable runtime PM so pm_callback_power_on uses pm_runtime_get_sync to gate
+++# register access behind genpd, ensuring the GPU power domain is up first.
+++ccflags-y += -DKBASE_PM_RUNTIME
+++
++ #
++ 
++ mali_kbase-y += \
++--- a/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
+++++ b/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
++@@ -22,6 +22,7 @@
++ #include <mali_kbase_defs.h>
++ #include <device/mali_kbase_device.h>
++ #include <linux/pm_runtime.h>
+++#include <linux/reset.h>
++ #include <linux/clk.h>
++ #include <linux/clk-provider.h>
++ #include <linux/regulator/consumer.h>
++@@ -29,6 +30,63 @@
++ 
++ #include "mali_kbase_config_platform.h"
++ 
+++static struct reset_control **resets;
+++static int nr_resets;
+++
+++static void resets_init(struct kbase_device *kbdev)
+++{
+++	struct device_node *np;
+++	int i;
+++
+++	np = kbdev->dev->of_node;
+++
+++	nr_resets = of_count_phandle_with_args(np, "resets", "#reset-cells");
+++	if (nr_resets <= 0) {
+++		nr_resets = 0;
+++		return;
+++	}
+++
+++	resets = devm_kcalloc(kbdev->dev, (size_t)nr_resets, sizeof(*resets),
+++			      GFP_KERNEL);
+++	if (!resets) {
+++		nr_resets = 0;
+++		return;
+++	}
+++
+++	for (i = 0; i < nr_resets; i++) {
+++		resets[i] = devm_reset_control_get_exclusive_by_index(
+++				kbdev->dev, i);
+++		if (IS_ERR(resets[i])) {
+++			dev_warn(kbdev->dev,
+++				 "Failed to get GPU reset %d, skipping resets\n",
+++				 i);
+++			resets = NULL;
+++			nr_resets = 0;
+++			return;
+++		}
+++	}
+++}
+++
+++static int pm_callback_soft_reset(struct kbase_device *kbdev)
+++{
+++	int i;
+++
+++	if (resets) {
+++		for (i = 0; i < nr_resets; i++)
+++			reset_control_assert(resets[i]);
+++
+++		udelay(10);
+++
+++		for (i = 0; i < nr_resets; i++)
+++			reset_control_deassert(resets[i]);
+++
+++		udelay(10);
+++	}
+++
+++	/* Return 0 to let the normal soft reset sequence proceed */
+++	return 0;
+++}
+++
++ /*
++  * When CONFIG_PM_CLK is active, the genpd framework calls
++  * pm_clk_suspend/pm_clk_resume which also manages device clocks.
++@@ -199,7 +254,13 @@ static int kbase_device_runtime_init(struct kbase_device *kbdev)
++ 	pm_runtime_set_autosuspend_delay(kbdev->dev, AUTO_SUSPEND_DELAY);
++ 	pm_runtime_use_autosuspend(kbdev->dev);
++ 
++-	pm_runtime_set_active(kbdev->dev);
+++	/*
+++	 * Use set_suspended (not set_active) so the first pm_runtime_get_sync
+++	 * actually calls through to genpd and powers on the domain. set_active
+++	 * marks the device as already on, causing get_sync to return immediately
+++	 * before hardware is ready, leading to an SError on first register write.
+++	 */
+++	pm_runtime_set_suspended(kbdev->dev);
++ 	pm_runtime_enable(kbdev->dev);
++ 
++ 	if (!pm_runtime_enabled(kbdev->dev)) {
++@@ -209,6 +269,9 @@ static int kbase_device_runtime_init(struct kbase_device *kbdev)
++ 		ret = -EINVAL;
++ 	}
++
+++	if (!ret)
+++		resets_init(kbdev);
+++
++ 	return ret;
++ }
++ #endif /* KBASE_PM_RUNTIME */
++@@ -268,6 +321,7 @@ struct kbase_pm_callback_conf pm_callbacks = {
++ 	.power_on_callback = pm_callback_power_on,
++ 	.power_off_callback = pm_callback_power_off,
++ 	.power_suspend_callback = pm_callback_suspend,
+++	.soft_reset_callback = pm_callback_soft_reset,
++ 	.power_resume_callback = pm_callback_resume,
++ #ifdef KBASE_PM_RUNTIME
++ 	.power_runtime_init_callback = kbase_device_runtime_init,
+diff --git a/projects/ROCKNIX/devices/H700/patches/mali-bifrost/002-lowercase-interrupts-first.patch b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/002-lowercase-interrupts-first.patch
+new file mode 100644
+index 0000000..96e0d4c
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/002-lowercase-interrupts-first.patch
+@@ -0,0 +1,31 @@
++diff --git a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
++index a6e8d66..4f380de 100644
++--- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+++++ b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
++@@ -440,9 +440,9 @@ static struct kbase_device *to_kbase_device(struct device *dev)
++ static int get_irqs(struct kbase_device *kbdev, struct platform_device *pdev)
++ {
++ 	int i;
++-	static const char *const irq_names_caps[] = { "JOB", "MMU", "GPU" };
+++	static const char *const irq_names[] = { "job", "mmu", "gpu" };
++ 
++-	for (i = 0; i < ARRAY_SIZE(irq_names_caps); i++) {
+++	for (i = 0; i < ARRAY_SIZE(irq_names); i++) {
++ 		struct irq_data *irqdata;
++ 		int irq;
++ 
++@@ -452,11 +452,11 @@ static int get_irqs(struct kbase_device *kbdev, struct platform_device *pdev)
++ 		 * first then try using Lower case names. If both attempts fail then
++ 		 * we assume there is no IRQ resource specified for the GPU.
++ 		 */
++-		irq = platform_get_irq_byname(pdev, irq_names_caps[i]);
+++		irq = platform_get_irq_byname(pdev, irq_names[i]);
++ 		if (irq < 0) {
++-			static const char *const irq_names[] = { "job", "mmu", "gpu" };
+++			static const char *const irq_names_caps[] = { "JOB", "MMU", "GPU" };
++ 
++-			irq = platform_get_irq_byname(pdev, irq_names[i]);
+++			irq = platform_get_irq_byname(pdev, irq_names_caps[i]);
++ 		}
++ 
++ 		if (irq < 0)
+diff --git a/projects/ROCKNIX/devices/H700/patches/mali-bifrost/004-devfreq-resume-flush-workqueue.patch b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/004-devfreq-resume-flush-workqueue.patch
+new file mode 100644
+index 0000000..e08221a
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/004-devfreq-resume-flush-workqueue.patch
+@@ -0,0 +1,32 @@
++Subject: [PATCH] mali_kbase: wait for devfreq resume work on system resume
++
++kbase_device_suspend() enqueues DEVFREQ_WORK_SUSPEND and then calls
++flush_workqueue() to block until it actually runs. kbase_device_resume()
++enqueues the mirror-image DEVFREQ_WORK_RESUME but never waits for it -
++system resume (and rendering) can complete before the queued work item
++gets around to calling devfreq_resume_device(), which is what restarts
++the GPU's DVFS governor polling. Until that catches up, the GPU can be
++left at whatever (low) frequency it was at across suspend while already
++being asked to render - observed as an FPS drop right after suspend/
++resume from freeze/idle that self-corrects once the governor's next
++poll fires.
++
++Make resume symmetric with suspend by flushing the workqueue before
++returning.
++
++---
++--- a/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+++++ b/product/kernel/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
++@@ -5976,8 +5976,11 @@
++ 
++ #ifdef CONFIG_MALI_DEVFREQ
++ 	dev_dbg(dev, "Callback %s\n", __func__);
++-	if (kbdev->devfreq)
+++	if (kbdev->devfreq) {
++ 		kbase_devfreq_enqueue_work(kbdev, DEVFREQ_WORK_RESUME);
+++		/* Wait for DEVFREQ_WORK_RESUME or the GPU stays at a low frequency after resume */
+++		flush_workqueue(kbdev->devfreq_queue.workq);
+++	}
++ #endif
++ 	return 0;
++ }
+diff --git a/projects/ROCKNIX/devices/H700/patches/mali-bifrost/005-platform-devicetree-hold-gpu-in-reset-across-runtime-pm.patch b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/005-platform-devicetree-hold-gpu-in-reset-across-runtime-pm.patch
+new file mode 100644
+index 0000000..3743995
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mali-bifrost/005-platform-devicetree-hold-gpu-in-reset-across-runtime-pm.patch
+@@ -0,0 +1,105 @@
++Subject: [PATCH] platform/devicetree: hold GPU in reset across runtime PM
++
++On Allwinner H616/H700 the Mali-G31 sits in a PPU power domain
++(prcm_ppu index 2) and has a bus reset (RST_BUS_GPU). The devicetree
++platform callbacks never asserted that reset, so genpd powered the
++domain down while the GPU was still out of reset. The system then hung
++hard (no panic, no trace) right after the first runtime suspend. Forcing
++the PPU gate off by hand while the GPU was out of reset reproduced the
++same hang.
++
++The reset was also never deasserted on the power-on path (it was only
++toggled from soft_reset_callback), so on a fresh boot the GPU_ID register
++read back 0 and probe failed with -22.
++
++Follow panfrost's runtime PM ordering for this SoC:
++  - runtime resume: deassert reset, then enable regulators/clocks
++  - runtime suspend: disable clocks/regulators, then assert reset
++
++Also complete the runtime-off path in the runtime term callback. The
++teardown path resumes the device one last time and nothing suspends it
++again before the power domain is detached. That left the regulator
++consumer enabled (WARN in _regulator_put() on rmmod) and the domain
++powered down with the GPU out of reset. This supersedes the earlier
++003-fix-unbalanced-regulator.patch, which only added a matching
++enable/disable pair and did not fix the imbalance.
++
++Tested on RG35XX-2024 (H700): probe OK; 50+ autosuspend/resume cycles
++with the GPU domain going off-0 each time; 15 rmmod/insmod cycles with
++no WARN and no hang.
++
++---
++--- a/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
+++++ b/product/kernel/drivers/gpu/arm/midgard/platform/devicetree/mali_kbase_runtime_pm.c
++@@ -293,6 +293,8 @@ static int kbase_device_runtime_init(struct kbase_device *kbdev)
++ 	return ret;
++ }
++ 
+++static void pm_callback_runtime_off(struct kbase_device *kbdev);
+++
++ static void kbase_device_runtime_disable(struct kbase_device *kbdev)
++ {
++ 	dev_dbg(kbdev->dev, "%s\n", __func__);
++@@ -302,14 +304,49 @@ static void kbase_device_runtime_disable(struct kbase_device *kbdev)
++ 			 __func__, atomic_read(&kbdev->dev->power.usage_count));
++ 
++ 	pm_runtime_disable(kbdev->dev);
+++
+++	/*
+++	 * Teardown resumes the device one last time and nothing suspends it
+++	 * again before the power domain is detached. Run the runtime-off path
+++	 * by hand so clocks/regulators stay balanced (avoids the
+++	 * _regulator_put() enable_count WARN) and the GPU is held in reset
+++	 * when the domain is powered down.
+++	 */
+++	if (!pm_runtime_status_suspended(kbdev->dev)) {
+++		pm_callback_runtime_off(kbdev);
+++		pm_runtime_set_suspended(kbdev->dev);
+++	}
++ }
++ #endif /* KBASE_PM_RUNTIME */
++ 
+++static void gpu_resets_set(bool assert)
+++{
+++	int i;
+++
+++	if (!resets)
+++		return;
+++
+++	for (i = 0; i < nr_resets; i++) {
+++		if (assert)
+++			reset_control_assert(resets[i]);
+++		else
+++			reset_control_deassert(resets[i]);
+++	}
+++}
+++
++ static int pm_callback_runtime_on(struct kbase_device *kbdev)
++ {
++ 	dev_dbg(kbdev->dev, "%s\n", __func__);
++ 
++ #if !MALI_USE_CSF
+++	/*
+++	 * Release the GPU bus reset before ungating its clocks, matching
+++	 * panfrost's runtime resume ordering on Allwinner H616/H700.
+++	 */
+++	if (resets) {
+++		gpu_resets_set(false);
+++		udelay(10);
+++	}
++ 	enable_gpu_power_control(kbdev);
++ #endif
++ 	return 0;
++@@ -321,6 +358,12 @@ static void pm_callback_runtime_off(struct kbase_device *kbdev)
++ 
++ #if !MALI_USE_CSF
++ 	disable_gpu_power_control(kbdev);
+++	/*
+++	 * Hold the GPU in reset before genpd powers the domain down. Removing
+++	 * power from the H616/H700 GPU domain while RST_BUS_GPU is deasserted
+++	 * hangs the system.
+++	 */
+++	gpu_resets_set(true);
++ #endif
++ }
++ 
+diff --git a/projects/ROCKNIX/devices/H700/patches/mesa/0001-pan-bi-panvk-panfrost-fix-subgroups-on-4-wide-Bifros.patch b/projects/ROCKNIX/devices/H700/patches/mesa/0001-pan-bi-panvk-panfrost-fix-subgroups-on-4-wide-Bifros.patch
+new file mode 100644
+index 0000000..5dedb11
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mesa/0001-pan-bi-panvk-panfrost-fix-subgroups-on-4-wide-Bifros.patch
+@@ -0,0 +1,295 @@
++From 2938b68706c9d41a72e7c247036942a632b5cb1b Mon Sep 17 00:00:00 2001
++From: rebase <rebase@local>
++Date: Sat, 5 Dec 2026 09:23:13 +0000
++Subject: [PATCH] pan/bi,panvk,panfrost: fix subgroups on 4-wide Bifrost
++ (G31/G51/G71/G72)
++
++---
++ src/gallium/drivers/panfrost/pan_screen.c     |  2 +-
++ src/gallium/drivers/panfrost/pan_shader.c     |  2 +-
++ src/panfrost/compiler/bifrost/bi_quirks.h     |  4 +-
++ .../compiler/bifrost/bifrost_compile.c        | 43 ++++++++++++++++---
++ src/panfrost/compiler/bifrost/bifrost_nir.c   | 12 +++---
++ src/panfrost/compiler/pan_compiler.h          | 16 +++++++
++ .../vulkan/panvk_vX_physical_device.c         | 12 +++---
++ src/panfrost/vulkan/panvk_vX_shader.c         |  8 ++--
++ 8 files changed, 75 insertions(+), 24 deletions(-)
++
++diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
++index 23659ae..a330d50 100644
++--- a/src/gallium/drivers/panfrost/pan_screen.c
+++++ b/src/gallium/drivers/panfrost/pan_screen.c
++@@ -654,7 +654,7 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
++    caps->max_local_size = 32768;
++    caps->max_clock_frequency = 800; /* MHz -- TODO */
++    caps->max_compute_units = dev->core_count;
++-   caps->subgroup_sizes = pan_subgroup_size(dev->arch);
+++   caps->subgroup_sizes = pan_gpu_subgroup_size(panfrost_device_gpu_id(dev));
++    caps->max_variable_threads_per_block = 1024; // TODO
++ }
++ 
++diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
++index 920be21..7058fc8 100644
++--- a/src/gallium/drivers/panfrost/pan_shader.c
+++++ b/src/gallium/drivers/panfrost/pan_shader.c
++@@ -740,7 +740,7 @@ panfrost_get_compute_state_info(struct pipe_context *pipe, void *cso,
++    info->max_threads = pan_compute_max_thread_count(&dev->kmod.dev->props,
++                                                     cs->info.work_reg_count);
++    info->private_memory = cs->info.tls_size;
++-   info->simd_sizes = pan_subgroup_size(dev->arch);
+++   info->simd_sizes = pan_gpu_subgroup_size(panfrost_device_gpu_id(dev));
++    info->preferred_simd_size = info->simd_sizes;
++ }
++ 
++diff --git a/src/panfrost/compiler/bifrost/bi_quirks.h b/src/panfrost/compiler/bifrost/bi_quirks.h
++index 5305db6..d289412 100644
++--- a/src/panfrost/compiler/bifrost/bi_quirks.h
+++++ b/src/panfrost/compiler/bifrost/bi_quirks.h
++@@ -21,7 +21,9 @@
++  * These GPUs use a simple encoding of CLPER that does not support
++  * inactive_result, subgroup_size, or lane_op. Using those features requires
++  * lowering to additional ALU instructions. The encoding forces inactive_result
++- * = zero, subgroup_size = subgroup4, and lane_op = none. */
+++ * = zero, subgroup_size = subgroup4, and lane_op = none. These GPUs have
+++ * 4-wide warps (see pan_gpu_subgroup_size) and no WMASK either: both fault
+++ * with INSTR_INVALID_ENC on Mali-G31. */
++ 
++ #define BIFROST_LIMITED_CLPER (1 << 1)
++ 
++diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
++index fc3168c..e26893d 100644
++--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
+++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
++@@ -2062,8 +2062,27 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
++    case nir_intrinsic_ballot_relaxed: {
++       assert(instr->src[0].ssa->bit_size == 32);
++       enum bi_subgroup subgroup =
++-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
++-      bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
+++         bi_subgroup_from_cluster_size(
+++            pan_gpu_subgroup_size(b->shader->inputs->gpu_id));
+++
+++      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+++         /* No WMASK: gather bit 0 of each of the 4 lanes with CLPER_OLD, which
+++          * reads zero from inactive lanes. */
+++         assert(subgroup == BI_SUBGROUP_SUBGROUP4);
+++         bi_index src = bi_src_index(&instr->src[0]);
+++         bi_index mask = bi_imm_u32(0);
+++
+++         for (unsigned i = 0; i < 4; ++i) {
+++            bi_index lane = bi_clper_old_i32(b, src, bi_imm_u8(i));
+++            bi_index bit =
+++               bi_lshift_and_i32(b, lane, bi_imm_u32(1), bi_imm_u8(0));
+++            mask = bi_lshift_or_i32(b, bit, mask, bi_imm_u8(i));
+++         }
+++
+++         bi_mov_i32_to(b, dst, mask);
+++      } else {
+++         bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
+++      }
++       break;
++    }
++ 
++@@ -2072,11 +2091,21 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
++       enum bi_inactive_result inactive_result = BI_INACTIVE_RESULT_ZERO;
++       enum bi_lane_op lane_op = BI_LANE_OP_NONE;
++       enum bi_subgroup subgroup =
++-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
++-      bi_clper_i32_to(b, dst,
++-                      bi_src_index(&instr->src[0]),
++-                      bi_byte(bi_src_index(&instr->src[1]), 0),
++-                      inactive_result, lane_op, subgroup);
+++         bi_subgroup_from_cluster_size(
+++            pan_gpu_subgroup_size(b->shader->inputs->gpu_id));
+++
+++      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+++         /* Implicitly inactive_result = zero, lane_op = none, subgroup4, which
+++          * is what we ask for with the 4-wide subgroups of these GPUs. */
+++         assert(subgroup == BI_SUBGROUP_SUBGROUP4);
+++         bi_clper_old_i32_to(b, dst, bi_src_index(&instr->src[0]),
+++                             bi_byte(bi_src_index(&instr->src[1]), 0));
+++      } else {
+++         bi_clper_i32_to(b, dst,
+++                         bi_src_index(&instr->src[0]),
+++                         bi_byte(bi_src_index(&instr->src[1]), 0),
+++                         inactive_result, lane_op, subgroup);
+++      }
++       break;
++    }
++ 
++diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
++index 85ebf2a..9525612 100644
++--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
+++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
++@@ -392,7 +392,7 @@ bi_optimize_late(nir_shader *nir, uint64_t gpu_id,
++    if (any_indirects) {
++       nir_divergence_analysis(nir);
++       NIR_PASS(_, nir, bi_lower_divergent_indirects,
++-               pan_subgroup_size(pan_arch(gpu_id)));
+++               pan_gpu_subgroup_size(gpu_id));
++    }
++ }
++ 
++@@ -506,7 +506,7 @@ static bool
++ bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++ {
++    uint64_t gpu_id = *(uint64_t *)data;
++-   unsigned int arch = pan_arch(gpu_id);
+++   const unsigned subgroup_size = pan_gpu_subgroup_size(gpu_id);
++ 
++    b->cursor = nir_before_instr(&intr->instr);
++ 
++@@ -538,16 +538,15 @@ bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++        * nir_udiv_imm with a power of two divisor, which pan_subgroup_size is,
++        * will construct a right shift instead of an udiv.
++        */
++-      val = nir_udiv_imm(b, flat_local_id, pan_subgroup_size(arch));
+++      val = nir_udiv_imm(b, flat_local_id, subgroup_size);
++       break;
++    }
++ 
++    case nir_intrinsic_load_subgroup_size:
++-      val = nir_imm_int(b, pan_subgroup_size(arch));
+++      val = nir_imm_int(b, subgroup_size);
++       break;
++ 
++    case nir_intrinsic_load_num_subgroups: {
++-      uint32_t subgroup_size = pan_subgroup_size(arch);
++       assert(!b->shader->info.workgroup_size_variable);
++       uint32_t workgroup_size =
++          b->shader->info.workgroup_size[0] *
++@@ -869,6 +868,7 @@ bifrost_postprocess_nir(nir_shader *nir,
++ 
++    const uint64_t gpu_id = inputs->gpu_id;
++    const unsigned gpu_arch = pan_arch(gpu_id);
+++   const unsigned subgroup_size = pan_gpu_subgroup_size(gpu_id);
++ 
++    if (gpu_arch >= 9)
++       NIR_PASS(_, nir, pan_nir_lower_image_64bit);
++@@ -1035,7 +1035,7 @@ bifrost_postprocess_nir(nir_shader *nir,
++     * to scalar first.
++     */
++    const nir_lower_subgroups_options lower_subgroup_opts = {
++-      .subgroup_size = pan_subgroup_size(gpu_arch),
+++      .subgroup_size = subgroup_size,
++       .ballot_bit_size = 32,
++       .ballot_components = 1,
++       .lower_to_scalar = true,
++diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
++index 9024a9a..f0b8d95 100644
++--- a/src/panfrost/compiler/pan_compiler.h
+++++ b/src/panfrost/compiler/pan_compiler.h
++@@ -16,6 +16,7 @@
++ #include "util/u_dynarray.h"
++ #include "util/format/u_formats.h"
++ #include "util/shader_stats.h"
+++#include "panfrost/compiler/bifrost/bi_quirks.h"
++ 
++ struct pan_shader_info;
++ 
++@@ -584,6 +585,21 @@ pan_subgroup_size(unsigned arch)
++       return 1;
++ }
++ 
+++/*
+++ * Subgroup size of a specific GPU. Within v7, the v7.0 cores (Mali-G31/G51)
+++ * have 4-wide warps like v6, while later Bifrost cores have 8-wide warps. The
+++ * 4-wide cores are exactly the ones with the limited CLPER encoding.
+++ */
+++static inline unsigned
+++pan_gpu_subgroup_size(uint64_t gpu_id)
+++{
+++   if (pan_arch(gpu_id) == 7 &&
+++       (bifrost_get_quirks(gpu_id) & BIFROST_LIMITED_CLPER))
+++      return 4;
+++
+++   return pan_subgroup_size(pan_arch(gpu_id));
+++}
+++
++ /*
++  * Helper returning the maximum offset in bytes (exclusive) that a LD_VAR_BUF*
++  * instruction can use.
++diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
++index dd8b768..8429fba 100644
++--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
+++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
++@@ -802,6 +802,8 @@ panvk_per_arch(get_physical_device_properties)(
++    os_get_page_size(&os_page_size);
++ 
++    const bool has_disk_cache = device->vk.disk_cache != NULL;
+++   const unsigned subgroup_size =
+++      pan_gpu_subgroup_size(device->kmod.dev->props.gpu_id);
++ 
++    /* Ensure that the max threads count per workgroup is valid for Bifrost */
++    assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
++@@ -1009,7 +1011,7 @@ panvk_per_arch(get_physical_device_properties)(
++       .sparseResidencyStandard3DBlockShape = false,
++ 
++       /* Vulkan 1.1 properties */
++-      .subgroupSize = pan_subgroup_size(PAN_ARCH),
+++      .subgroupSize = subgroup_size,
++       /* We only support VS, FS, and CS.
++        *
++        * The HW may spawn VS invocations for non-existing indices, which could
++@@ -1123,11 +1125,11 @@ panvk_per_arch(get_physical_device_properties)(
++       .framebufferIntegerColorSampleCounts = sample_counts,
++ 
++       /* Vulkan 1.3 properties */
++-      .minSubgroupSize = pan_subgroup_size(PAN_ARCH),
++-      .maxSubgroupSize = pan_subgroup_size(PAN_ARCH),
+++      .minSubgroupSize = subgroup_size,
+++      .maxSubgroupSize = subgroup_size,
++       .maxComputeWorkgroupSubgroups =
++          device->kmod.dev->props.max_threads_per_wg /
++-         pan_subgroup_size(PAN_ARCH),
+++         subgroup_size,
++       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
++       .maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE,
++       .maxPerStageDescriptorInlineUniformBlocks =
++@@ -1287,7 +1289,7 @@ panvk_per_arch(get_physical_device_properties)(
++       .shaderCoreMask = device->kmod.dev->props.shader_present,
++       .shaderCoreCount = util_bitcount(device->kmod.dev->props.shader_present),
++       .shaderWarpsPerCore = device->kmod.dev->props.max_threads_per_core /
++-                            (pan_subgroup_size(PAN_ARCH) * 2),
+++                            (subgroup_size * 2),
++ 
++       /* VK_ARM_scheduling_controls */
++       .schedulingControlsFlags =
++diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
++index 73f3475..23a5118 100644
++--- a/src/panfrost/vulkan/panvk_vX_shader.c
+++++ b/src/panfrost/vulkan/panvk_vX_shader.c
++@@ -2015,9 +2015,11 @@ panvk_shader_serialize(struct vk_device *vk_dev,
++ 
++ static VkResult
++ panvk_shader_get_executable_properties(
++-   UNUSED struct vk_device *device, const struct vk_shader *vk_shader,
+++   struct vk_device *device, const struct vk_shader *vk_shader,
++    uint32_t *executable_count, VkPipelineExecutablePropertiesKHR *properties)
++ {
+++   const unsigned subgroup_size = pan_gpu_subgroup_size(
+++      to_panvk_physical_device(device->physical)->kmod.dev->props.gpu_id);
++    struct panvk_shader *shader =
++       container_of(vk_shader, struct panvk_shader, vk);
++ 
++@@ -2035,7 +2037,7 @@ panvk_shader_get_executable_properties(
++       vk_outarray_append_typed(VkPipelineExecutablePropertiesKHR, &out, props)
++       {
++          props->stages = mesa_to_vk_shader_stage(shader->vk.stage);
++-         props->subgroupSize = pan_subgroup_size(PAN_ARCH);
+++         props->subgroupSize = subgroup_size;
++ 
++          if (variant_name != NULL) {
++             VK_PRINT_STR(props->name, "%s %s", variant_name, stage_name);
++@@ -2053,7 +2055,7 @@ panvk_shader_get_executable_properties(
++                                   props)
++          {
++             props->stages = mesa_to_vk_shader_stage(shader->vk.stage);
++-            props->subgroupSize = pan_subgroup_size(PAN_ARCH);
+++            props->subgroupSize = subgroup_size;
++ 
++             if (variant_name != NULL) {
++                VK_PRINT_STR(props->name, "%s %s varying", variant_name,
++-- 
++2.56.1
++
+diff --git a/projects/ROCKNIX/devices/H700/patches/mesa/0002-libpan-skip-indexed-indirect-draws-with-no-indices.patch b/projects/ROCKNIX/devices/H700/patches/mesa/0002-libpan-skip-indexed-indirect-draws-with-no-indices.patch
+new file mode 100644
+index 0000000..a5f8a30
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mesa/0002-libpan-skip-indexed-indirect-draws-with-no-indices.patch
+@@ -0,0 +1,30 @@
++From 763fc9597c75b839b0d58b7e09d3fbedfc3dcb8d Mon Sep 17 00:00:00 2001
++From: rebase <rebase@local>
++Date: Sat, 5 Dec 2026 09:23:15 +0000
++Subject: [PATCH 1/2] libpan: skip indexed indirect draws with no indices
++
++---
++ src/panfrost/libpan/draw_helper.cl | 7 +++++--
++ 1 file changed, 5 insertions(+), 2 deletions(-)
++
++diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
++index a61aa32..274a402 100644
++--- a/src/panfrost/libpan/draw_helper.cl
+++++ b/src/panfrost/libpan/draw_helper.cl
++@@ -403,8 +403,11 @@ panlib_patch_job_type_header(global struct mali_job_header_packed *desc,
++ static void
++ panlib_patch_draw(struct panlib_draw_info *draw)
++ {
++-   /* First of all, we need to ensure each jobs have the proper header */
++-   bool is_null_job = draw->vertex_range == 0 || draw->instance.count == 0;
+++   /* First of all, we need to ensure each jobs have the proper header.
+++    * vertex_range alone misses indexed draws with indexCount == 0: the
+++    * min/max search finds no index then, and max - min + 1 wraps. */
+++   bool is_null_job = draw->vertex_range == 0 || draw->vertex.count == 0 ||
+++                      draw->instance.count == 0;
++ 
++    if (draw->idvs_job != NULL) {
++       panlib_patch_job_type_header(
++-- 
++2.56.1
++
+diff --git a/projects/ROCKNIX/devices/H700/patches/mesa/0004-libpan-panvk-spread-the-index-min-max-search-over-th.patch b/projects/ROCKNIX/devices/H700/patches/mesa/0004-libpan-panvk-spread-the-index-min-max-search-over-th.patch
+new file mode 100644
+index 0000000..0dba3ae
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/patches/mesa/0004-libpan-panvk-spread-the-index-min-max-search-over-th.patch
+@@ -0,0 +1,115 @@
++From e71a32d78faaa23394e4e7c91e737f7dd9cdb3a5 Mon Sep 17 00:00:00 2001
++From: rebase <rebase@local>
++Date: Sat, 5 Dec 2026 09:23:15 +0000
++Subject: [PATCH 2/2] libpan, panvk: spread the index min/max search over the
++ grid
++
++---
++ src/panfrost/libpan/draw_helper.cl         | 22 +++++++---------------
++ src/panfrost/libpan/draw_helper.h          |  3 +++
++ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c | 14 +++++++++++---
++ 3 files changed, 21 insertions(+), 18 deletions(-)
++
++diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
++index 274a402..96b7e6e 100644
++--- a/src/panfrost/libpan/draw_helper.cl
+++++ b/src/panfrost/libpan/draw_helper.cl
++@@ -597,25 +597,17 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
++                                        uint32_t index_bytes_log2__3,
++                                        uint8_t primitive_restart__2)
++ {
++-   /* Max count of values to process per thread */
++-   const uint32_t max_count_per_thread = 1024;
++-
++    const uint32_t index_bit_size = (1 << index_bytes_log2__3) * 8;
++    const uint32_t start = cmd->firstIndex;
++    const uint32_t index_count = cmd->indexCount;
+++   /* Strided over the whole grid: neighbouring threads read neighbouring
+++    * indices, and a thread's serial loads are few however the grid was
+++    * sized */
+++   const uint32_t stride = cl_global_size.x;
++ 
++-   uint32_t base_idx = cl_global_id.x * max_count_per_thread;
++-
++-   /* If the thread is out of range, bail out */
++-   if (base_idx >= index_count)
+++   if (cl_global_id.x >= index_count)
++       return;
++ 
++-   /* Compute expected max iteration to do in this thread */
++-   uint32_t count = MIN2(max_count_per_thread, index_count - base_idx);
++-
++-   /* Sanity check so nothing weird will happen */
++-   assert(base_idx + count <= index_count);
++-
++    uint32_t local_min = ((uint64_t)1 << index_bit_size) - 1;
++    uint32_t local_max = 0;
++ 
++@@ -623,8 +615,8 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
++ #define MINMAX_SEARCH_CASE(sz)                                                 \
++    case sz: {                                                                  \
++       global uint##sz##_t *indices = (global uint##sz##_t *)index_buffer_ptr;  \
++-      for (uint32_t i = 0; i < count; i++) {                                   \
++-         uint32_t val = (uint32_t)indices[start + base_idx + i];               \
+++      for (uint32_t i = cl_global_id.x; i < index_count; i += stride) {        \
+++         uint32_t val = (uint32_t)indices[start + i];                          \
++          if (primitive_restart__2 && val == UINT##sz##_MAX)                    \
++             continue;                                                          \
++          local_min = min(local_min, val);                                      \
++diff --git a/src/panfrost/libpan/draw_helper.h b/src/panfrost/libpan/draw_helper.h
++index bcdab62..39ec671 100644
++--- a/src/panfrost/libpan/draw_helper.h
+++++ b/src/panfrost/libpan/draw_helper.h
++@@ -21,6 +21,9 @@ enum panlib_varying_buf_id {
++    PANLIB_VARY_BUF_MAX,
++ };
++ 
+++/* Indices a thread of the min/max search is sized for; 64 threads a group */
+++#define PANLIB_MINMAX_PER_THREAD 16
+++
++ struct libpan_draw_helper_index_min_max_result {
++     uint32_t min;
++     uint32_t max;
++diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++index 2379035..7a0e912 100644
++--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++@@ -45,6 +45,8 @@ struct panvk_draw_data {
++    struct panvk_draw_info info;
++    unsigned vertex_range;
++    unsigned padded_vertex_count;
+++   /* vkCmdDrawIndexed's indexCount, for sizing the min/max search */
+++   uint32_t direct_index_count;
++    struct mali_invocation_packed invocation;
++    struct {
++       uint64_t varyings;
++@@ -1599,10 +1601,15 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
++                         0, copy_desc_job_id, &write_job, false);
++       util_dynarray_append(&batch->jobs, write_job.cpu);
++ 
+++      /* A direct draw's count is known; an indirect one's is at most what
+++       * the bound index buffer holds. The search strides over the grid, so
+++       * capped, it still covers them all. */
++       const uint32_t index_count =
++-         draw->info.index.buffer_size / draw->info.index.index_size;
++-      uint32_t wg_count = DIV_ROUND_UP(index_count, 65536);
++-      assert(wg_count <= 65536);
+++         draw->direct_index_count
+++            ? draw->direct_index_count
+++            : draw->info.index.buffer_size / draw->info.index.index_size;
+++      uint32_t wg_count =
+++         CLAMP(DIV_ROUND_UP(index_count, 64 * PANLIB_MINMAX_PER_THREAD), 1, 64);
++ 
++       panlib_draw_index_minmax_search_helper_struct(
++          &precomp_ctx, panlib_1d_with_jm_deps(wg_count, 0, write_job_id),
++@@ -1838,6 +1845,7 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
++          .indirect.stride = 0,
++          .prim = panvk_get_client_prim(cmdbuf),
++       },
+++      .direct_index_count = indexCount,
++    };
++ 
++    panvk_cmd_draw_indirect(cmdbuf, &draw);
++-- 
++2.56.1
++
+diff --git a/projects/ROCKNIX/packages/graphics/libmali/package.mk b/projects/ROCKNIX/packages/graphics/libmali/package.mk
+index 84fef57..48330a6 100644
+--- a/projects/ROCKNIX/packages/graphics/libmali/package.mk
++++ b/projects/ROCKNIX/packages/graphics/libmali/package.mk
+@@ -43,7 +43,7 @@ esac
+ 
+ # new repo base from jeffycn mirror
+ case "${DEVICE}" in
+-  RK3326|RK3566|RK3576)
++  RK3326|RK3566|RK3576|H700)
+     PKG_SITE="https://github.com/JeffyCN/mirrors"
+     PKG_SHA256="54b8af924f582f7da7e120fbad4812a502cc7cc67f6d6ab061377cb403f3eb2d"
+     PKG_VERSION="4233031d818e97a19e8a9cdbbd5c15795ededd93"
+@@ -101,14 +101,20 @@ post_makeinstall_target() {
+       curl -Lo ${INSTALL}/usr/lib/libmali-${MALI_FAMILY}-${DRIVER_VERSION}-x11-gbm.so ${PKG_SITE}/raw/master/lib/aarch64-linux-gnu/libmali-${MALI_FAMILY}-${DRIVER_VERSION}-x11-gbm.so
+   fi
+   # S922X - mali vulkan libs need moving
+-  if [[ "${DEVICE}" =~ S922X|RK3326|RK3566|RK3576 ]] && [ "${ARCH}" = "aarch64" ]; then
++  if [[ "${DEVICE}" =~ S922X|RK3326|RK3566|RK3576|H700 ]] && [ "${ARCH}" = "aarch64" ]; then
+     mv "${INSTALL}"/usr/lib/mali/libMaliVulkan.* "${INSTALL}"/usr/lib/
+   fi
+-  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576 ]] && [ "${ARCH}" = "arm" ]; then
++  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|H700 ]] && [ "${ARCH}" = "arm" ]; then
+     mv "${INSTALL}"/usr/lib32/mali/libMaliVulkan.* "${INSTALL}"/usr/lib32/
+   fi
+-  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576 ]]; then
++  if [[ "${DEVICE}" =~ RK3326|RK3566|RK3576|H700 ]]; then
+     rm -f "${INSTALL}"/etc/profile.d/mali-priority.sh
+   fi
+ 
++  # The H616/H700 Mali-G31 has no AFBC (AFBC_FEATURES != 0) but the Rockchip
++  # blob assumes it does; patch the blob to never use AFBC. Must run after
++  # patchelf above: the script verifies the exact resulting file.
++  if [ "${DEVICE}" = "H700" ] && [ "${ARCH}" = "aarch64" ]; then
++    python3 "${PKG_DIR}/scripts/patch-libmali-noafbc.py" "${INSTALL}/usr/lib/libmali.so.1.10.0"
++  fi
+ }
+diff --git a/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py b/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
+new file mode 100755
+index 0000000..faad59c
+--- /dev/null
++++ b/projects/ROCKNIX/packages/graphics/libmali/scripts/patch-libmali-noafbc.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0
++"""
++Disable AFBC in the Rockchip libmali bifrost-g31 g29p1 blob for SoCs whose
++Mali-G31 is configured without AFBC (Allwinner H616/H700: GPU register
++AFBC_FEATURES = 0x00010001). The blob assumes every G31 supports AFBC and
++places render targets in AFBC layout, which makes fragment jobs fault with
++DATA_INVALID_FAULT.
++
++Each patch entry is (file offset, expected original words, replacement words).
++The script refuses to modify anything unless the input matches the known blob
++exactly, so a libmali version bump fails the build loudly instead of silently
++producing a broken library.
++
++usage: patch-libmali-noafbc.py <libmali.so>   (patched in place)
++"""
++import hashlib
++import struct
++import sys
++
++KNOWN_SHA256 = "9a931238bf5dd65d58e30bc92d6ab4e8417f858b5778dc2fb7fb6430dc7d3b83"
++
++MOV_W0_0 = 0x52800000
++RET = 0xD65F03C0
++
++PATCHES = [
++    # Per-format "AFBC supported" switch (HAL): used by Vulkan image creation.
++    # Make it always return false.
++    (0x19BB8C0, (0x12003C01, 0x7100D83F), (MOV_W0_0, RET)),
++    # GLES/EGL surface format-word builder: its 6th argument (w5) requests
++    # AFBC layout (callers pass width > 15 && height > 15). Force it to 0, the
++    # same path the driver already takes for small surfaces.
++    # "and w5, w5, #0xff" -> "mov w5, #0"
++    (0x425FE4, (0x12001CA5,), (0x52800005,)),
++    # Default of the WAYLAND_AFBC config option (Wayland window buffers):
++    # true -> false. "strb w0, [x8, #8]" -> "strb wzr, [x8, #8]"
++    (0x1C70C68, (0x39002100,), (0x3900211F,)),
++]
++
++
++def main():
++    path = sys.argv[1]
++    data = bytearray(open(path, "rb").read())
++    digest = hashlib.sha256(data).hexdigest()
++    if digest != KNOWN_SHA256:
++        sys.exit(f"{path}: unexpected sha256 {digest}; refusing to patch")
++    for off, orig, new in PATCHES:
++        cur = struct.unpack_from(f"<{len(orig)}I", data, off)
++        if cur != orig:
++            sys.exit(f"{path}: unexpected code at {off:#x}: {[hex(w) for w in cur]}")
++        struct.pack_into(f"<{len(new)}I", data, off, *new)
++    open(path, "wb").write(data)
++    print(f"{path}: applied {len(PATCHES)} AFBC patch(es)")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/projects/ROCKNIX/packages/hardware/quirks/platforms/H700/090-ui_service b/projects/ROCKNIX/packages/hardware/quirks/platforms/H700/090-ui_service
+index e8843f7..dd35532 100755
+--- a/projects/ROCKNIX/packages/hardware/quirks/platforms/H700/090-ui_service
++++ b/projects/ROCKNIX/packages/hardware/quirks/platforms/H700/090-ui_service
+@@ -6,4 +6,6 @@
+ ### Set the default device configuration
+ cat <<EOF >/storage/.config/profile.d/090-ui_service
+ UI_SERVICE="sway.service essway.service"
++# panfrost mode: unlock the experimental panvk on the non-conformant Mali-G31
++PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+ EOF
+diff --git a/projects/ROCKNIX/packages/linux-drivers/mali-bifrost/package.mk b/projects/ROCKNIX/packages/linux-drivers/mali-bifrost/package.mk
+index 13aa62d..6c7b08c 100644
+--- a/projects/ROCKNIX/packages/linux-drivers/mali-bifrost/package.mk
++++ b/projects/ROCKNIX/packages/linux-drivers/mali-bifrost/package.mk
+@@ -22,6 +22,10 @@ make_target() {
+       MALI_PLATFORM="meson"
+       EXTRA_PLATFORM_CONFIG="  CONFIG_MALI_DEVFREQ=y"
+       ;;
++    H700)
++      MALI_PLATFORM="devicetree"
++      EXTRA_PLATFORM_CONFIG="  CONFIG_MALI_DEVFREQ=y"
++      ;;
+     *)
+       MALI_PLATFORM="devicetree"
+       ;;

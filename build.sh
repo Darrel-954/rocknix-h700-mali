@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+#
+# Build a ROCKNIX image for Allwinner H700 handhelds with the Mali blob GPU stack.
+# See README.md for what this does and why.
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATCH_DIR="${HERE}/patches"
+ROCKNIX_URL="https://github.com/ROCKNIX/distribution.git"
+# The upstream commit every patch here was built and tested on.
+TESTED_REF="0864f4c89ac560d2c8a4d073fc80fe470d0b90ab"
+BRANCH="h700-mali"
+DEVICE="H700"
+MIN_FREE_GB=80
+
+REF="tested"
+SRC="${HERE}/rocknix"
+USE_DOCKER=0
+CHECK_ONLY=0
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Fetches ROCKNIX, applies the H700 Mali patches and builds a flashable image.
+
+Options:
+  --ref REF     What to build on top of (default: tested)
+                  tested   the upstream commit these patches were tested on
+                  latest   the newest ROCKNIX release tag (experimental)
+                  next     the tip of ROCKNIX's next branch (experimental)
+                  <ref>    any tag, branch or commit of ROCKNIX
+  --src DIR     ROCKNIX checkout to use or create (default: ./rocknix)
+  --docker      Build inside ROCKNIX's build container (needs docker or podman)
+  --check       Only fetch and apply the patches, don't build
+  -h, --help    Show this help
+EOF
+}
+
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ref)    [ $# -ge 2 ] || die "--ref needs a value"; REF="$2"; shift 2 ;;
+    --src)    [ $# -ge 2 ] || die "--src needs a value"; SRC="$2"; shift 2 ;;
+    --docker) USE_DOCKER=1; shift ;;
+    --check)  CHECK_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+done
+
+SRC="$(mkdir -p "$(dirname "${SRC}")" && cd "$(dirname "${SRC}")" && pwd)/$(basename "${SRC}")"
+
+for cmd in git python3; do
+  command -v "${cmd}" >/dev/null || die "'${cmd}' is required"
+done
+if [ "${CHECK_ONLY}" = 0 ] && [ "${USE_DOCKER}" = 0 ]; then
+  command -v make >/dev/null || die "'make' is required (or use --docker)"
+fi
+ls "${PATCH_DIR}"/*.patch >/dev/null 2>&1 || die "no patches found in ${PATCH_DIR}"
+
+# --- Resolve what to build on -------------------------------------------------
+
+case "${REF}" in
+  tested)
+    TARGET="${TESTED_REF}"
+    ;;
+  latest)
+    log "Looking up the newest ROCKNIX release"
+    TARGET="$(git ls-remote --tags --refs "${ROCKNIX_URL}" \
+      | sed -n 's|.*refs/tags/\([0-9]\{8\}\)$|\1|p' | sort | tail -n 1)"
+    [ -n "${TARGET}" ] || die "could not find a ROCKNIX release tag"
+    ;;
+  *)
+    TARGET="${REF}"
+    ;;
+esac
+log "Building on: ${TARGET}"
+if [ "${REF}" != "tested" ] && [ "${TARGET}" != "${TESTED_REF}" ]; then
+  warn "only ${TESTED_REF:0:7} is tested; newer ROCKNIX may not take the patches or may not work"
+fi
+
+# --- Get the source -----------------------------------------------------------
+
+if [ -d "${SRC}/.git" ]; then
+  origin="$(git -C "${SRC}" remote get-url origin 2>/dev/null || true)"
+  case "${origin}" in
+    *ROCKNIX/distribution*) ;;
+    *) die "${SRC} is not a ROCKNIX checkout (origin: ${origin:-none})" ;;
+  esac
+  if [ -d "${SRC}/.git/rebase-apply" ]; then
+    git -C "${SRC}" am --abort
+  fi
+  if [ -n "$(git -C "${SRC}" status --porcelain --untracked-files=no)" ]; then
+    die "${SRC} has uncommitted changes; commit, stash or remove them first"
+  fi
+elif [ -e "${SRC}" ] && [ -n "$(ls -A "${SRC}")" ]; then
+  die "${SRC} exists and is not a git checkout"
+else
+  log "Cloning ROCKNIX into ${SRC} (history only, files are fetched as needed)"
+  git clone --filter=blob:none --no-checkout "${ROCKNIX_URL}" "${SRC}"
+fi
+
+log "Fetching ${TARGET}"
+git -C "${SRC}" fetch --filter=blob:none --tags origin \
+  "+refs/heads/next:refs/remotes/origin/next"
+if ! git -C "${SRC}" rev-parse -q --verify "${TARGET}^{commit}" >/dev/null &&
+   ! git -C "${SRC}" rev-parse -q --verify "origin/${TARGET}^{commit}" >/dev/null; then
+  git -C "${SRC}" fetch --filter=blob:none origin "${TARGET}" ||
+    die "ROCKNIX has no ref named '${TARGET}'"
+  TARGET_COMMIT="$(git -C "${SRC}" rev-parse FETCH_HEAD)"
+elif git -C "${SRC}" rev-parse -q --verify "${TARGET}^{commit}" >/dev/null; then
+  TARGET_COMMIT="$(git -C "${SRC}" rev-parse "${TARGET}^{commit}")"
+else
+  TARGET_COMMIT="$(git -C "${SRC}" rev-parse "origin/${TARGET}^{commit}")"
+fi
+
+log "Checking out ${TARGET_COMMIT:0:12} as branch ${BRANCH}"
+git -C "${SRC}" checkout -q -B "${BRANCH}" "${TARGET_COMMIT}"
+
+# --- Apply the patches --------------------------------------------------------
+
+log "Applying $(ls "${PATCH_DIR}"/*.patch | wc -l) patches"
+if ! git -C "${SRC}" -c user.name="rocknix-h700-mali" -c user.email="build@localhost" \
+     am -q -3 --whitespace=nowarn "${PATCH_DIR}"/*.patch; then
+  failed="$(cat "${SRC}/.git/rebase-apply/final-commit" 2>/dev/null | head -n 1 || true)"
+  git -C "${SRC}" am --abort || true
+  die "patch '${failed:-?}' does not apply to ${TARGET}. ROCKNIX changed the same files; \
+build with --ref tested, or port the patch (see README.md, 'Moving to a newer ROCKNIX')"
+fi
+git -C "${SRC}" --no-pager log --oneline "${TARGET_COMMIT}..HEAD"
+
+if [ "${CHECK_ONLY}" = 1 ]; then
+  log "All patches apply. Source ready in ${SRC} (branch ${BRANCH}); not building (--check)."
+  exit 0
+fi
+
+# --- Build --------------------------------------------------------------------
+
+free_gb="$(df -Pk "${SRC}" | awk 'NR==2 { print int($4 / 1048576) }')"
+if [ "${free_gb}" -lt "${MIN_FREE_GB}" ]; then
+  warn "only ${free_gb} GB free under ${SRC}; a full H700 build needs about ${MIN_FREE_GB} GB"
+fi
+
+cd "${SRC}"
+STAMP="$(mktemp)"
+trap 'rm -f "${STAMP}"' EXIT
+BUILD_LOG="${SRC}/build-${DEVICE}.log"
+
+if [ "${USE_DOCKER}" = 1 ]; then
+  command -v docker >/dev/null || command -v podman >/dev/null ||
+    die "--docker needs docker or podman"
+  log "Building in ROCKNIX's build container (several hours on a first build). Log: ${BUILD_LOG}"
+  make "docker-${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
+else
+  # ROCKNIX's dependency check on Arch-based hosts asks for gcc-12/g++-12 by name.
+  # Nothing in the build calls them, so point those names at the host compiler.
+  if ! command -v gcc-12 >/dev/null && [ -r /etc/os-release ] &&
+     grep -qiE '^ID(_LIKE)?=.*(arch|endeavouros)' /etc/os-release; then
+    shim="${SRC}/.host-gcc12"
+    mkdir -p "${shim}"
+    ln -sf "$(command -v gcc)" "${shim}/gcc-12"
+    ln -sf "$(command -v g++)" "${shim}/g++-12"
+    export PATH="${shim}:${PATH}"
+    log "No gcc-12 on this host: using ${shim} (links to the host gcc/g++)"
+  fi
+  log "Building (several hours on a first build). Log: ${BUILD_LOG}"
+  make "${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
+fi
+
+# --- Report -------------------------------------------------------------------
+
+mapfile -t outputs < <(find "${SRC}/target" -maxdepth 1 -newer "${STAMP}" \
+  \( -name "ROCKNIX-${DEVICE}.aarch64-*.img.gz" -o -name "ROCKNIX-${DEVICE}.aarch64-*.tar" \) | sort)
+[ "${#outputs[@]}" -gt 0 ] || die "the build finished but produced no image; see ${BUILD_LOG}"
+
+echo
+log "Done. Built on ROCKNIX ${TARGET} (${TARGET_COMMIT:0:12}):"
+for f in "${outputs[@]}"; do
+  case "${f}" in
+    *-DDR3.img.gz) what="flash to SD card (boards with DDR3 memory)" ;;
+    *-DDR4.img.gz) what="flash to SD card (boards with DDR4 memory)" ;;
+    *.img.gz)      what="flash to SD card" ;;
+    *.tar)         what="update an existing install (copy to /storage/.update)" ;;
+  esac
+  printf '  %s\n      %s\n' "${f}" "${what}"
+  [ -f "${f}.sha256" ] && printf '      sha256 %s\n' "$(cut -d' ' -f1 "${f}.sha256")"
+done
+echo
+echo "See README.md for which image to pick and how to flash or update."

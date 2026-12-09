@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Darrel-954 <366899932+Darrel-954@users.noreply.github.com>
+Date: Sun, 06 Dec 2026 04:01:09 +0000
+Subject: [PATCH 3/6] H700: use the always_on Mali power policy
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../filesystem/usr/lib/udev/rules.d/90-mali-power-policy.rules  | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-power-policy.rules
+
+diff --git a/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-power-policy.rules b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-power-policy.rules
+new file mode 100644
+index 0000000..d8bf908
+--- /dev/null
++++ b/projects/ROCKNIX/devices/H700/filesystem/usr/lib/udev/rules.d/90-mali-power-policy.rules
+@@ -0,0 +1,2 @@
++# coarse_demand powers the GPU down between frames and misses vblanks at 120 Hz.
++ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="1800000.gpu", DRIVER=="mali", ATTR{power_policy}="always_on"
