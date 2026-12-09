@@ -71,10 +71,13 @@ case "${REF}" in
     TARGET="${TESTED_REF}"
     ;;
   latest)
-    log "Looking up the newest ROCKNIX release"
-    TARGET="$(git ls-remote --tags --refs "${ROCKNIX_URL}" \
-      | sed -n 's|.*refs/tags/\([0-9]\{8\}\)$|\1|p' | sort | tail -n 1)"
-    [ -n "${TARGET}" ] || die "could not find a ROCKNIX release tag"
+    # The release GitHub marks as latest, i.e. the one with published images.
+    # Newer date tags can exist without a published release.
+    log "Looking up the latest published ROCKNIX release"
+    command -v curl >/dev/null || die "'curl' is required for --ref latest"
+    TARGET="$(curl -fsSL "https://api.github.com/repos/ROCKNIX/distribution/releases/latest" \
+      | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')" ||
+      die "could not look up the latest ROCKNIX release"
     ;;
   *)
     TARGET="${REF}"
@@ -82,7 +85,7 @@ case "${REF}" in
 esac
 log "Building on: ${TARGET}"
 if [ "${REF}" != "tested" ] && [ "${TARGET}" != "${TESTED_REF}" ]; then
-  warn "only ${TESTED_REF:0:7} is tested; newer ROCKNIX may not take the patches or may not work"
+  warn "the patches were tested on ROCKNIX ${TESTED_REF:0:7}; on ${TARGET} they may not apply or may not work"
 fi
 
 # --- Get the source -----------------------------------------------------------

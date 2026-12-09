@@ -106,7 +106,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `--ref tested` | Build on the ROCKNIX commit these patches were tested on. **Default.** |
-| `--ref latest` | Build on the newest ROCKNIX release tag. Experimental, see [below](#which-rocknix-it-builds-on). |
+| `--ref latest` | Build on ROCKNIX's latest published release (the one with downloadable images). See [below](#which-rocknix-it-builds-on). |
 | `--ref next` | Build on the tip of ROCKNIX's development branch. Experimental. |
 | `--ref <ref>` | Any ROCKNIX tag, branch or commit. |
 | `--src DIR` | Where the ROCKNIX checkout lives (default `./rocknix`). Reused on later runs. |
@@ -126,8 +126,9 @@ ROCKNIX commit, re-applies the patches and lets ROCKNIX rebuild only what change
 ## What the script does, step by step
 
 1. **Resolves the base.** `tested` is a fixed ROCKNIX commit (`0864f4c`, from the `next`
-   branch, December 2026). `latest` asks GitHub for the newest release tag (tags are dates,
-   for example `20261208`).
+   branch, December 2026). `latest` asks GitHub which release is marked as latest, the one
+   whose images are on ROCKNIX's download page (for example `20261202`). Release names are
+   dates. A newer date tag can exist before its release is published; `latest` ignores those.
 2. **Gets the ROCKNIX source.** The first run clones
    `https://github.com/ROCKNIX/distribution.git` as a partial clone: full history, but file
    contents only for what gets checked out. Later runs fetch into the same checkout. It
@@ -235,12 +236,17 @@ The patches were developed, built and tested on ROCKNIX commit
 7.2, sway as the compositor). `./build.sh` with no options builds on exactly that commit, and
 the result is byte-for-byte the source tree that was tested.
 
-`--ref latest` and `--ref next` build on newer ROCKNIX. That only works if the patches still
-apply, and even then nothing guarantees the result works, because ROCKNIX changes underneath
-them.
+That commit is ROCKNIX release **`20261202`** (the current published release as of
+9 December 2026) plus 14 later commits, none of which touch the H700: fixes for other devices
+and emulator version bumps. So the default build is, in practice, the current official
+release with the Mali changes added.
 
-**As of 9 December 2026 the newer refs do not build.** ROCKNIX release `20261208` and `next`
-changed the H700 in two big ways:
+`--ref latest` builds on the published release itself. All six patches apply to `20261202`
+as they are. Each time ROCKNIX publishes a new release, `latest` moves to it, and whether the
+patches still apply (and still work) depends on what that release changed.
+
+**Coming next upstream: KWin and Linux 7.3.** ROCKNIX's `next` branch and the unreleased
+`20261208` tag already change the H700 in two big ways, and the patches don't apply to them:
 
 - **The compositor changed from sway to KWin.** The Mali blob has only been tested under
   sway. It may well work under KWin, but nobody has checked.
@@ -249,7 +255,9 @@ changed the H700 in two big ways:
 
 The textual conflicts are small (three patches touch lines ROCKNIX also changed; see
 [Moving to a newer ROCKNIX](#moving-to-a-newer-rocknix)), but porting them should come with a
-round of testing on a device.
+round of testing on a device. Once a release with these changes is published, `--ref latest`
+will stop at the first conflicting patch until the patches are ported; `--ref tested` keeps
+working regardless.
 
 ## What the patches change
 
@@ -452,7 +460,7 @@ Then replace `patches/` with the new set, build, and test on a device: boot to t
 a GPU-heavy game, sleep and wake a few times, RetroArch with black frame insertion. Once it's
 good, set `TESTED_REF` at the top of `build.sh` to the new base commit.
 
-Known conflicts against ROCKNIX `20261208` / `next` (9 December 2026):
+Known conflicts against ROCKNIX `next` and the unreleased `20261208` tag (9 December 2026):
 
 - `devices/H700/linux/linux.aarch64.conf`: ROCKNIX added kernel options next to
   `CONFIG_DRM_PANFROST`. Just set it to `=m` again.
