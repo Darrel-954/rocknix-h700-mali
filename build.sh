@@ -217,6 +217,7 @@ if [ "${USE_DOCKER}" = 1 ]; then
     log "Release build in ROCKNIX's build container at /build (several hours on a first build). Log: ${BUILD_LOG}"
     env -i PATH="${PATH}" HOME=/tmp TERM="${TERM:-dumb}" LANG=C.UTF-8 TZ=UTC \
       KBUILD_BUILD_USER=rocknix KBUILD_BUILD_HOST=builder DOCKER_WORK_DIR=/build \
+      DOCKER_EXTRA_OPTS="-e PWD=/build" \
       make "docker-${DEVICE}" 2>&1 | tee "${BUILD_LOG}"
   else
     log "Building in ROCKNIX's build container (several hours on a first build). Log: ${BUILD_LOG}"
