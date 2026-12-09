@@ -24,6 +24,13 @@ tells you which file to flash.
 ROCKNIX commit; see [Which ROCKNIX it builds on](#which-rocknix-it-builds-on) before
 pointing it at anything newer.
 
+> [!TIP]
+> **Just want to install it?** You don't need to build anything. Download a ready image from
+> this repository's [Releases page](../../releases/latest), then follow
+> [Installing the result](#installing-the-result). Pick DDR3 or DDR4 as explained there, and
+> check the download against `SHA256SUMS` if you can. Building is only needed to change the
+> patches or move to a newer ROCKNIX.
+
 ---
 
 ## Contents
@@ -261,7 +268,8 @@ build is a full build in a fresh checkout, so use a separate `--src` folder for 
 
 ## Installing the result
 
-The build leaves three files in `<checkout>/target/`:
+A release on the [Releases page](../../releases/latest), or your own build in
+`<checkout>/target/`, has these three files:
 
 | File | Use |
 |---|---|
@@ -292,7 +300,7 @@ memory). Use the same variant as the official ROCKNIX image that boots on your d
 
    ```sh
    cat ROCKNIX-H700.aarch64-<date>.tar | ssh root@<device> 'cat > /storage/.update/.incoming; sync'
-   ssh root@<device> 'sha256sum /storage/.update/.incoming'   # compare with the .tar.sha256 file
+   ssh root@<device> 'sha256sum /storage/.update/.incoming'   # compare with SHA256SUMS (or the .tar.sha256 file of your own build)
    ssh root@<device> 'mv /storage/.update/.incoming /storage/.update/ROCKNIX-H700.aarch64-<date>.tar && sync && reboot'
    ```
 
@@ -300,7 +308,7 @@ memory). Use the same variant as the official ROCKNIX image that boots on your d
 
 **Don't use ROCKNIX's built-in online updater** on a device running this build. It installs
 the official release, which has none of these changes; you'd be back to Panfrost only. To
-update, rebuild with this script and install the new `.tar`.
+update, install the `.tar` from a newer release here, or rebuild with this script.
 
 ## Checking that it works
 
@@ -604,7 +612,13 @@ tried.
 
 - The patches in `patches/` modify ROCKNIX, which is GPL-2.0; they're under the same license.
   The kernel driver patches are GPL-2.0 like the driver.
-- `build.sh` is GPL-2.0.
+- `build.sh` is GPL-2.0. The full text is in [`LICENSE`](LICENSE).
 - The Mali blob (`libmali`) is proprietary ARM software under ARM's end user license
-  agreement. It isn't part of this repository: ROCKNIX's build downloads it from its usual
-  source, and the built image includes its license under `/usr/share/licenses/libmali/`.
+  agreement. It isn't in this repository's source: a build downloads it from the same place
+  ROCKNIX's own build does. The images on the Releases page do contain it (patched as
+  described above), just as the official ROCKNIX images for Rockchip devices contain the same
+  blob, and include its license under `/usr/share/licenses/libmali/`.
+- Released images contain ROCKNIX and everything it ships, each under its own license.
+  Their sources are ROCKNIX's
+  ([github.com/ROCKNIX/distribution](https://github.com/ROCKNIX/distribution)) plus the
+  patches here; `build.sh` reproduces a release from them.
