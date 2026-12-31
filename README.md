@@ -93,7 +93,8 @@ An ordinary ROCKNIX image for H700 devices, plus:
 Verified on the device with this patch set: EmulationStation at 60 and 120 Hz, PPSSPP
 (Vulkan), RetroArch 64-bit cores (black frame insertion on and off), a 32-bit RetroArch core
 (gpsp, `glcore` video driver), a PortMaster port drawing through SDL's KMSDRM backend,
-`vkcube`, and GPU frequency scaling and overclock. Sleep/wake (three cycles with
+`vkcube`, and GPU frequency scaling and overclock. Patch 7 was tested separately on a
+large 64-bit Vulkan game (see its section). Sleep/wake (three cycles with
 EmulationStation running, then a game) was tested with patch 1 only, before patches 3 to 6
 were added; it hasn't been re-run since.
 
@@ -359,7 +360,7 @@ That commit is ROCKNIX release **`20261202`** (the current published release as 
 and emulator version bumps. So the default build is, in practice, the current official
 release with the Mali changes added.
 
-`--ref latest` builds on the published release itself. All six patches apply to `20261202`
+`--ref latest` builds on the published release itself. All seven patches apply to `20261202`
 as they are. Each time ROCKNIX publishes a new release, `latest` moves to it, and whether the
 patches still apply (and still work) depends on what that release changed.
 
@@ -379,7 +380,7 @@ working regardless.
 
 ## What the patches change
 
-Six patches, one commit each in the built tree. In order:
+Seven patches, one commit each in the built tree. In order:
 
 ### 1. `H700: use the Mali blob GPU stack`
 
@@ -481,6 +482,28 @@ cores) had no 32-bit Mali library and fell back to Mesa's software renderer.
 `ADDITIONAL_PACKAGES_32BIT="libmali"` adds the 32-bit blob, and the patch script carries
 the same five patches for its ARM (Thumb-2) code. The driver switch already handles the
 32-bit libraries the same way as the 64-bit ones.
+
+### 7. `libmali: H700: give 64-bit programs a 4 GB JIT address zone`
+
+When a 64-bit program starts using the GPU, the blob asks the kernel driver for a 1 GB
+"JIT" address zone (`KBASE_IOCTL_MEM_JIT_INIT`). The blob uses this zone for GPU working
+memory it reserves on demand while rendering. `mali_kbase` r54p2 creates exactly 1 GB.
+Rockchip's g29p1 kernel driver, which the blob was built against, makes the zone 4 GB for
+the same request. Large Vulkan scenes reserve more than 1 GB of that address space, even
+though only a few tens of MB of it is ever backed by memory. Once the zone is full, every
+further JIT allocation fails: the kernel log fills with `Failed to map memory on GPU`
+(hundreds a second) and the program stalls.
+
+The patch script changes the requested size to 4 GB (two instructions:
+`mov w5, #0x40000000` / `lsr w5, w5, w1` become their 64-bit forms with `0x100000000`).
+The process's GPU address layout then matches g29p1's: 3840 MB SAME_VA, 4096 MB JIT,
+256 MB EXEC_VA. 32-bit programs aren't affected: for them the kernel ignores the requested
+size and JIT always uses the existing 4 GB zone.
+
+Tested with a large 64-bit game port (Vulkan) in a scene that showed the errors whenever
+the camera turned. With the stock blob it logged 177 to 348 errors a second while turning.
+With the patched one it logged none, and its JIT zone peaked at 1104 MB. The zone layout can
+be checked as root while a program runs: `cat /sys/kernel/debug/mali0/ctx/<pid>_*/mem_zones`.
 
 ## Why it builds instead of patching a downloaded image
 
